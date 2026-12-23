@@ -3,8 +3,8 @@
 A half-hourly data platform for the Japanese wholesale power market, built entirely
 from **public** sources (JEPX, the 9 regional TSOs, OCCTO, HJKS) plus open weather data.
 
-Read `docs/PLAN.md` for the roadmap and `docs/SOURCES.md` for source details and known quirks
-before making design decisions.
+Read `docs/PLAN.md` for the roadmap, `docs/SOURCES.md` for source details and known quirks, and
+`docs/DESIGN_REQUIREMENTS.md` for failure modes the pipeline must handle, before making design decisions.
 
 ## Goals
 

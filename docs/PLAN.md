@@ -93,6 +93,9 @@ On a fresh machine without it: `uv sync`, then re-run the backfill (earliest mon
    so gaps like step 1 can't happen silently.
 4. `mart_net_demand_floor` for Kyushu (Stage A milestone).
 
+Design requirements for steps 6, 7, 12 and 13 (per-source jobs, re-pulling the previous day,
+alert once then escalate, run history) are listed in `docs/DESIGN_REQUIREMENTS.md` (added 2026-12-23).
+
 ## First month checklist
 
 - [ ] Week 1: review weather project; scaffold repo; JEPX ingestion into bronze
