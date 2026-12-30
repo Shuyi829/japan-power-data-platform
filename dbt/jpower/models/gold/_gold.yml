@@ -22,3 +22,49 @@ models:
           - accepted_values:
               arguments:
                 values: [ok, missing, invalid]
+
+  - name: kyushu_supply_30min
+    description: >
+      Kyushu supply and demand per half hour, one column per metric (average MW),
+      latest revision. Exported to data/exports/kyushu_supply_30min.csv.
+      Curtailment of thermal and biomass is only published from April 2026 (NULL before).
+    columns:
+      - name: period_start_jst
+        tests: [unique, not_null]
+      - name: demand_mw
+        description: Area demand (エリア需要), average MW.
+      - name: solar_mw
+        description: Solar generation, average MW (can dip a few MW below zero at night).
+      - name: wind_mw
+        description: Wind generation, average MW.
+      - name: interconnector_net_export_mw
+        description: Positive = export out of Kyushu.
+      - name: missing_metrics
+        description: Number of metrics whose source value was blank or invalid (0 = complete).
+
+  - name: mart_net_demand_floor
+    description: >
+      Net demand (demand - solar - wind) vs JEPX day-ahead area price per area and half
+      hour, with floor (0.01 JPY/kWh) and market-split flags. Supply drives the rows;
+      prices are NULL where no JEPX result exists. Kyushu only for now.
+      Exported to data/exports/mart_net_demand_floor.csv.
+    columns:
+      - name: area_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('areas')
+                field: area_code
+      - name: period_start_jst
+        tests: [not_null]
+      - name: net_demand_mw
+        description: demand_mw - solar_mw - wind_mw (average MW).
+      - name: renewable_share
+        description: (solar + wind) / demand, 0-1+ (can exceed 1 when exporting or pumping).
+      - name: area_price_jpy_kwh
+        description: JEPX day-ahead area price for the period.
+      - name: is_floor
+        description: True when the area price is at the 0.01 JPY/kWh floor.
+      - name: is_split_from_system
+        description: True when the area price differs from the system price (market split).

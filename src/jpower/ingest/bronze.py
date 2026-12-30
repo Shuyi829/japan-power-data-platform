@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import duckdb
 import requests
@@ -64,7 +64,10 @@ update bronze.manifest set method = 'http' where method is null;  -- rows from b
 
 
 class HttpSession(Protocol):
-    def get(self, url: str, timeout: float) -> requests.Response: ...
+    def request(
+        self, method: str, url: str, *, data: dict[str, str] | None, headers: dict[str, str],
+        timeout: float,
+    ) -> requests.Response: ...  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -92,16 +95,40 @@ def period_key(source: SourceConfig, day: dt.date) -> str:
         return day.strftime("%Y%m%d")
     if source.frequency == "monthly":
         return day.strftime("%Y%m")
+    if source.frequency == "fiscal_yearly":
+        return f"FY{fiscal_year(day)}"
     return str(day.year)
 
 
-def render_url(source: SourceConfig, day: dt.date) -> str:
-    return source.url_template.format(
+def _render(template: str, day: dt.date) -> str:
+    return template.format(
         yyyymmdd=day.strftime("%Y%m%d"),
         yyyymm=day.strftime("%Y%m"),
         yyyy=day.strftime("%Y"),
         fy=fiscal_year(day),
     )
+
+
+def render_url(source: SourceConfig, day: dt.date) -> str:
+    return _render(source.url_template, day)
+
+
+def render_form(source: SourceConfig, day: dt.date) -> dict[str, str]:
+    """POST form fields, e.g. JEPX: {dir: spot_summary, file: spot_summary_2026.csv}."""
+    return {k: _render(v, day) for k, v in source.form.items()}
+
+
+def request_label(source: SourceConfig, day: dt.date) -> str:
+    """What the manifest records as the request: the URL, plus the form for POST sources."""
+    url = render_url(source, day)
+    form = render_form(source, day)
+    return f"{url} (POST {urlencode(form)})" if form else url
+
+
+def file_name(source: SourceConfig, day: dt.date) -> str:
+    if source.filename:
+        return _render(source.filename, day)
+    return Path(urlparse(render_url(source, day)).path).name or "download"
 
 
 def periods_between(source: SourceConfig, start: dt.date, end: dt.date) -> list[dt.date]:
@@ -124,7 +151,7 @@ def make_session() -> requests.Session:
         total=4,
         backoff_factor=2,
         status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=("GET",),
+        allowed_methods=("GET", "POST"),  # POST here = form-based file download, no side effects
     )
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
@@ -222,7 +249,7 @@ def download(
     session = session or make_session()
     downloaded_at = (now or dt.datetime.now(dt.UTC)).replace(tzinfo=None)
     key = period_key(source, day)
-    url = render_url(source, day)
+    url = request_label(source, day)
 
     def error_row(http_status: int | None, message: str) -> ManifestRow:
         row = ManifestRow(
@@ -232,7 +259,13 @@ def download(
         return row
 
     try:
-        resp = session.get(url, timeout=source.timeout_s)
+        resp = session.request(
+            source.http_method,
+            render_url(source, day),
+            data=render_form(source, day) or None,
+            headers=source.headers,
+            timeout=source.timeout_s,
+        )
     except requests.RequestException as exc:
         error_row(None, f"{type(exc).__name__}: {exc}")
         raise
@@ -240,9 +273,11 @@ def download(
         error_row(resp.status_code, f"HTTP {resp.status_code}")
         raise RuntimeError(f"{source.name} {key}: HTTP {resp.status_code} for {url}")
 
-    filename = Path(urlparse(url).path).name or "download"
+    if not resp.content:  # e.g. JEPX answers 200 with an empty body for a bad form request
+        error_row(200, "empty response body")
+        raise RuntimeError(f"{source.name} {key}: empty response for {url}")
     return _store(
-        source, key, url, resp.content, filename, con=con, bronze_root=bronze_root,
+        source, key, url, resp.content, file_name(source, day), con=con, bronze_root=bronze_root,
         downloaded_at=downloaded_at, http_status=200, method="http",
     )  # fmt: skip
 
@@ -265,7 +300,7 @@ def ingest_file(
     if downloaded_at is None:
         downloaded_at = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC)
     return _store(
-        source, period_key(source, day), render_url(source, day), path.read_bytes(), path.name,
+        source, period_key(source, day), request_label(source, day), path.read_bytes(), path.name,
         con=con, bronze_root=bronze_root, downloaded_at=downloaded_at.replace(tzinfo=None),
         http_status=None, method="manual",
     )  # fmt: skip

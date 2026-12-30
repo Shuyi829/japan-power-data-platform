@@ -16,6 +16,10 @@ jobs:
         run: uv sync
       - name: Ruff
         run: uv run ruff check . && uv run ruff format --check .
+      # The semantic layer tests read target/semantic_manifest.json, written by dbt parse.
+      - name: dbt parse (manifest + semantic manifest)
+        working-directory: dbt/jpower
+        run: uv run dbt parse --profiles-dir .
       - name: Pytest
         run: uv run pytest
       # No live downloads in CI: create empty raw tables, then build models and tests.

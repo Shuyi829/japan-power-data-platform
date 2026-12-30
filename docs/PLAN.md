@@ -50,7 +50,7 @@ Simplify steps 9–11 first if running behind (e.g. one region's plants, or unit
 
 JEPX intraday prices, imbalance prices, futures settlements.
 
-## Phase 2 — Market analytics marts
+## Phase 2 — Market analytics marts, semantic layer and web dashboard
 
 Each mart gets a short README explaining what it shows about the market.
 
@@ -58,7 +58,34 @@ Each mart gets a short README explaining what it shows about the market.
   0.01 JPY/kWh floor periods; curtailment. Start with Kyushu.
 - `mart_merit_order` — which units run at which price levels (Tokyo/Kansai).
 - `mart_market_split` — interconnector utilization vs. area price spreads; east–west frequency converters.
-- Lightweight dashboard (Streamlit or Evidence).
+
+### Semantic layer + web dashboard
+
+Goal: define each business metric once, and serve every chart (and later the Phase 4 agent)
+from those definitions. Same idea as a BI semantic model, built from scratch on public
+data with open-source tools (no measures, names or layouts copied from any employer's model).
+
+- **Semantic layer:** dbt semantic models + MetricFlow (`dbt-metricflow`, runs locally on
+  DuckDB; the hosted Semantic Layer API needs dbt Cloud, so it is not used).
+  - Entities: area, half-hour period.
+  - Dimensions: area, date, hour, month, fiscal year, weekday/holiday.
+  - Metrics: area price, system price, floor share (share of half hours at 0.01 JPY/kWh),
+    net demand, solar/wind curtailment, market-split spread (area − system price).
+- **Dashboard:** Streamlit (`dashboard/app.py`), reading `metrics.*` tables that
+  `python -m jpower.metrics` materializes from the dbt saved queries. Evidence was the
+  first choice, but it became Evidence Studio (account login, cloud warehouse by default),
+  so Streamlit was chosen on 2026-12-30: local, no account, Python. Public link later via
+  Streamlit Community Cloud, or Streamlit in Snowflake after the port.
+- **First slice — done 2026-12-30:** semantic model `net_demand_floor` (17 metrics incl.
+  floor share, split share, net demand at/above the floor, renewable share), 4 saved
+  queries (`floor_by_month`, `floor_by_fiscal_year`, `floor_by_hour`, `floor_by_day`),
+  Dagster asset `metrics/saved_queries`, and a Kyushu page: KPI row, monthly floor share,
+  area vs system price, hour × fiscal-year heatmap, net demand vs price scatter.
+  Next: more areas and marts as they land; host the page publicly.
+- **Later:** Streamlit in Snowflake after the Stage C port; the Phase 4 text-to-SQL agent
+  queries named metrics instead of writing raw joins.
+- Alternative if a live semantic-layer API is needed: Cube (open source, works with DuckDB),
+  at the cost of a second model outside dbt.
 
 ## Phase 3 — Forecasting and trading
 
@@ -70,9 +97,10 @@ Each mart gets a short README explaining what it shows about the market.
 
 ## Phase 4 — AI layer
 
-- Text-to-SQL agent over gold marts, with an evaluation set of questions and expected answers.
+- Text-to-SQL agent over gold marts and the Phase 2 semantic-layer metrics, with an evaluation
+  set of questions and expected answers.
 
-## Status (2026-11-11)
+## Status (2026-12-23)
 
 **Working end to end for Kyushu:** bronze download (or `--file` for hand-downloaded files)
 → `raw.area_supply` → `silver.area_supply` (latest revision, tested) →
@@ -84,14 +112,36 @@ months that drop out of Kyushu's ~3-year window, so copy the whole `data/` folde
 (bronze files + `japan_power.duckdb`, which holds the manifest) when moving machines.
 On a fresh machine without it: `uv sync`, then re-run the backfill (earliest months may be gone).
 
+**Refreshed 2026-12-23:** data now runs to 2026-12-23 10:30 JST (56,614 half hours, all `ok`),
+22/22 dbt checks pass. September and October 2026 had been replaced by final 22-column files and were
+re-pulled (see the SOURCES.md quirks log). The scheduler should re-pull the last ~3 months.
+
+**JEPX spot added 2026-12-30:** FY2023–FY2026 (1 April 2023 – 30 December 2026, covering
+the Kyushu history) downloaded through the JEPX form POST → `raw.spot_market` → `silver.spot_market` (area and system prices, volumes;
+latest revision, tested).
+
+**Dagster added 2026-12-30:** one daily job per source (`kyushu_area_supply_daily` 01:30 JST,
+`jepx_spot_daily` 11:00 JST): download the re-pull window → load raw → `dbt build` → export,
+plus a `dbt source freshness` check per raw table. Both jobs ran end to end on 2026-12-30.
+Schedules are defined but switched off until a Dagster process runs continuously.
+
+**Stage A milestone reached 2026-12-30:** `gold.mart_net_demand_floor` (Kyushu net demand
+vs JEPX area/system price, floor and market-split flags) and `gold.kyushu_supply_30min`
+(all Kyushu metrics, one column each), both exported to CSV and rebuilt by the daily jobs.
+First read: floor half hours have Kyushu net demand of about 2,800–3,900 MW on average vs
+about 8,200–8,700 MW otherwise; since FY2024 about 30% of 12:00 half hours are at the floor.
+72 pytest + 46 dbt checks pass.
+
 **Next steps, in order:**
-1. Refresh Kyushu from 2026-10-01 to today (data currently stops at 2026-10-27 10:30 JST),
-   then load, `dbt build`, export.
-2. JEPX day-ahead prices: download one spot CSV into `tests/fixtures/jepx/`, profile it,
-   add config + reader support, log in SOURCES.md.
-3. Daily Dagster schedule (download → load → dbt build → export) + `dbt source freshness`,
-   so gaps like step 1 can't happen silently.
-4. `mart_net_demand_floor` for Kyushu (Stage A milestone).
+1. Publish the dashboard (Streamlit Community Cloud needs the data: ship the small
+   `metrics.*` tables as files, or wait for the Snowflake port).
+2. Tokyo and Kansai area supply (step 4): config entries, fixtures, tests; the mart then
+   covers three areas.
+3. Weather per area (step 5), reusing the weather pipeline.
+4. (Optional) JEPX backfill of FY2005–FY2022; check each year's header layout.
+5. Keep the schedules running: a Dagster daemon (Windows Task Scheduler or a small VM),
+   then alerting (alert once, escalate, recovery message; DESIGN_REQUIREMENTS #8).
+6. Verify the posting times behind the schedules (JEPX file update, Kyushu last half hour).
 
 Design requirements for steps 6, 7, 12 and 13 (per-source jobs, re-pulling the previous day,
 alert once then escalate, run history) are listed in `docs/DESIGN_REQUIREMENTS.md` (added 2026-12-23).
@@ -104,7 +154,10 @@ alert once then escalate, run history) are listed in `docs/DESIGN_REQUIREMENTS.m
   - [x] Kyushu TSO monthly CSV: fixture, config entry, generic parser with header validation
   - [x] Kyushu: real bronze download, loader into `raw.area_supply`, dbt silver (latest revision + tests), gold `kyushu_demand_30min` + CSV export
   - [x] Kyushu backfill: 2023-10 … today (earliest available at the public URL), 3 layouts handled
-  - [ ] JEPX: find public CSV download, save fixture, config entry, bronze ingestion
+  - [x] JEPX: find public CSV download, save fixture, config entry, bronze ingestion (FY2026)
 - [ ] Week 2: Tokyo and Kansai TSO feeds; unified silver schema
 - [ ] Week 3: dbt models, tests, freshness checks; daily runs in Dagster
+  - [x] Dagster: per-source daily jobs and schedules, freshness checks (2026-12-30)
 - [ ] Week 4: `mart_net_demand_floor` + simple chart + first README write-up
+  - [x] `mart_net_demand_floor` and `kyushu_supply_30min` (2026-12-30)
+  - [x] MetricFlow metrics + Streamlit Kyushu floor-price page (2026-12-30)

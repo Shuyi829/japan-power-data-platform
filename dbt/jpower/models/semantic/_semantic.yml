@@ -1,0 +1,198 @@
+# Semantic layer (MetricFlow): every metric is defined once here and used by the
+# Evidence site (via `python -m jpower.metrics`) and later by the Phase 4 agent.
+version: 2
+
+models:
+  - name: metricflow_time_spine
+    description: Daily time spine required by MetricFlow.
+    time_spine:
+      standard_granularity_column: date_day
+    columns:
+      - name: date_day
+        granularity: day
+        tests: [unique, not_null]
+
+semantic_models:
+  - name: net_demand_floor
+    description: >
+      One row per area and half hour from gold.mart_net_demand_floor: demand, solar, wind,
+      net demand, curtailment, JEPX area and system price, floor and split flags.
+    model: ref('mart_net_demand_floor')
+    defaults:
+      agg_time_dimension: date
+    entities:
+      - name: area_period
+        type: primary
+        expr: area_code || '_' || cast(period_start_jst as varchar)
+    dimensions:
+      - name: date
+        type: time
+        type_params:
+          time_granularity: day
+      - name: area_code
+        type: categorical
+      - name: hour_of_day
+        type: categorical
+        expr: hour
+        description: Hour of day of period_start (JST), 0-23 ("hour" is a reserved grain name).
+      - name: fiscal_year
+        type: categorical
+        description: Japanese fiscal year (April-March).
+      - name: is_floor
+        type: categorical
+        description: Area price at the 0.01 JPY/kWh floor.
+      - name: is_split_from_system
+        type: categorical
+    measures:
+      - name: half_hours
+        agg: sum
+        expr: "1"
+      - name: priced_half_hours
+        agg: sum
+        expr: case when area_price_jpy_kwh is not null then 1 else 0 end
+      - name: floor_half_hours
+        agg: sum
+        expr: case when is_floor then 1 else 0 end
+      - name: split_half_hours
+        agg: sum
+        expr: case when is_split_from_system then 1 else 0 end
+      - name: area_price_avg
+        agg: average
+        expr: area_price_jpy_kwh
+      - name: system_price_avg
+        agg: average
+        expr: system_price_jpy_kwh
+      - name: spread_to_system_avg
+        agg: average
+        expr: spread_to_system_jpy_kwh
+      - name: demand_avg
+        agg: average
+        expr: demand_mw
+      - name: net_demand_avg
+        agg: average
+        expr: net_demand_mw
+      - name: solar_avg
+        agg: average
+        expr: solar_mw
+      - name: wind_avg
+        agg: average
+        expr: wind_mw
+      - name: solar_curtailment_avg
+        agg: average
+        expr: solar_curtailment_mw
+      - name: demand_sum
+        agg: sum
+        expr: demand_mw
+      - name: solar_wind_sum
+        agg: sum
+        expr: solar_mw + wind_mw
+
+metrics:
+  - name: half_hours
+    label: Half hours
+    type: simple
+    type_params: { measure: half_hours }
+  # Building blocks for the ratio metrics below (ratios reference metrics, not measures).
+  - name: priced_half_hours
+    label: Half hours with a JEPX price
+    type: simple
+    type_params: { measure: priced_half_hours }
+  - name: floor_half_hours
+    label: Half hours at the 0.01 floor
+    type: simple
+    type_params: { measure: floor_half_hours }
+  - name: split_half_hours
+    label: Half hours split from the system price
+    type: simple
+    type_params: { measure: split_half_hours }
+  - name: demand_mwh_x2
+    label: Sum of half-hourly demand (MW)
+    type: simple
+    type_params: { measure: demand_sum }
+  - name: solar_wind_mwh_x2
+    label: Sum of half-hourly solar + wind (MW)
+    type: simple
+    type_params: { measure: solar_wind_sum }
+  - name: floor_share
+    label: Share of half hours at the 0.01 floor
+    description: Floor half hours / half hours with a JEPX price (0-1).
+    type: ratio
+    type_params: { numerator: floor_half_hours, denominator: priced_half_hours }
+  - name: split_share
+    label: Share of half hours split from the system price
+    type: ratio
+    type_params: { numerator: split_half_hours, denominator: priced_half_hours }
+  - name: avg_area_price
+    label: Average area price (JPY/kWh)
+    type: simple
+    type_params: { measure: area_price_avg }
+  - name: avg_system_price
+    label: Average system price (JPY/kWh)
+    type: simple
+    type_params: { measure: system_price_avg }
+  - name: avg_spread_to_system
+    label: Average area minus system price (JPY/kWh)
+    type: simple
+    type_params: { measure: spread_to_system_avg }
+  - name: avg_demand_mw
+    label: Average demand (MW)
+    type: simple
+    type_params: { measure: demand_avg }
+  - name: avg_net_demand_mw
+    label: Average net demand (MW)
+    description: Demand minus solar minus wind, average MW.
+    type: simple
+    type_params: { measure: net_demand_avg }
+  - name: avg_net_demand_at_floor_mw
+    label: Average net demand at the floor (MW)
+    type: simple
+    type_params: { measure: net_demand_avg }
+    filter: "{{ Dimension('area_period__is_floor') }} = true"
+  - name: avg_net_demand_off_floor_mw
+    label: Average net demand above the floor (MW)
+    type: simple
+    type_params: { measure: net_demand_avg }
+    filter: "{{ Dimension('area_period__is_floor') }} = false"
+  - name: avg_solar_mw
+    label: Average solar (MW)
+    type: simple
+    type_params: { measure: solar_avg }
+  - name: avg_wind_mw
+    label: Average wind (MW)
+    type: simple
+    type_params: { measure: wind_avg }
+  - name: avg_solar_curtailment_mw
+    label: Average solar curtailment (MW)
+    type: simple
+    type_params: { measure: solar_curtailment_avg }
+  - name: renewable_share
+    label: Solar + wind share of demand
+    description: Sum of solar and wind / sum of demand (0-1+).
+    type: ratio
+    type_params: { numerator: solar_wind_mwh_x2, denominator: demand_mwh_x2 }
+
+saved_queries:
+  # Each saved query becomes a table metrics.<name> (python -m jpower.metrics).
+  - name: floor_by_month
+    description: Monthly floor share, prices, net demand and renewables per area.
+    query_params:
+      metrics: [half_hours, floor_share, split_share, avg_area_price, avg_system_price,
+                avg_net_demand_mw, renewable_share, avg_solar_curtailment_mw]
+      group_by: ["TimeDimension('metric_time', 'month')", "Dimension('area_period__area_code')"]
+  - name: floor_by_fiscal_year
+    description: Fiscal-year summary per area, incl. net demand at vs above the floor.
+    query_params:
+      metrics: [half_hours, floor_share, split_share, avg_area_price, avg_system_price,
+                avg_net_demand_at_floor_mw, avg_net_demand_off_floor_mw, renewable_share]
+      group_by: ["Dimension('area_period__fiscal_year')", "Dimension('area_period__area_code')"]
+  - name: floor_by_hour
+    description: Floor share and price by hour of day and fiscal year, per area.
+    query_params:
+      metrics: [floor_share, avg_area_price, avg_net_demand_mw, avg_solar_mw]
+      group_by: ["Dimension('area_period__hour_of_day')", "Dimension('area_period__fiscal_year')",
+                 "Dimension('area_period__area_code')"]
+  - name: floor_by_day
+    description: Daily floor share, price and net demand per area.
+    query_params:
+      metrics: [floor_share, avg_area_price, avg_system_price, avg_net_demand_mw, renewable_share]
+      group_by: ["TimeDimension('metric_time', 'day')", "Dimension('area_period__area_code')"]

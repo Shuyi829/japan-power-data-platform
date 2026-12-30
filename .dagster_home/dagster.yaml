@@ -1,0 +1,6 @@
+# Dagster instance config for local runs: `DAGSTER_HOME=<repo>/.dagster_home dagster dev`.
+# DuckDB allows one writer at a time, so runs are queued and never overlap.
+run_queue:
+  max_concurrent_runs: 1
+telemetry:
+  enabled: false

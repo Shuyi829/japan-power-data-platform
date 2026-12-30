@@ -27,8 +27,9 @@ dbt/**/logs/
 .user.yml
 
 # Dagster
-.dagster_home/
-dagster_home/
+# instance storage is local; only the instance config is tracked
+.dagster_home/*
+!.dagster_home/dagster.yaml
 
 # Logs / temp
 logs/

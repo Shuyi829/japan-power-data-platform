@@ -26,9 +26,11 @@ class FakeSession:
     def __init__(self, *responses):
         self.responses = list(responses)
         self.urls: list[str] = []
+        self.calls: list[tuple] = []
 
-    def get(self, url, timeout):
+    def request(self, method, url, *, data, headers, timeout):
         self.urls.append(url)
+        self.calls.append((method, url, data, headers))
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -147,3 +149,54 @@ def test_manual_file_is_stored_like_a_download(con, tmp_path: Path):
     assert again.status == "unchanged"
     methods = con.execute("select distinct method, http_status from bronze.manifest").fetchall()
     assert methods == [("manual", None)]
+
+
+POST_YEARLY = SourceConfig(
+    name="post_demo",
+    url_template="https://example.com/_download.php",
+    frequency="fiscal_yearly",
+    http_method="POST",
+    form={"dir": "spot_summary", "file": "spot_summary_{fy}.csv"},
+    headers={"Referer": "https://example.com/spot/"},
+    filename="spot_summary_{fy}.csv",
+)
+
+
+def test_post_form_download_uses_fiscal_year(con, tmp_path: Path):
+    session = FakeSession(FakeResponse(b"a,b\n1,2\n"))
+    row = download(
+        POST_YEARLY, dt.date(2027, 2, 1), con=con, bronze_root=tmp_path, session=session, now=T0
+    )
+    method, url, data, headers = session.calls[0]
+    assert method == "POST"
+    assert url == "https://example.com/_download.php"
+    assert data == {"dir": "spot_summary", "file": "spot_summary_2026.csv"}  # Feb 2027 = FY2026
+    assert headers == {"Referer": "https://example.com/spot/"}
+    assert row.period_key == "FY2026"
+    assert row.file_path.endswith("_spot_summary_2026.csv")
+    assert row.url == (
+        "https://example.com/_download.php (POST dir=spot_summary&file=spot_summary_2026.csv)"
+    )
+
+
+def test_get_download_sends_no_form(con, tmp_path: Path):
+    session = FakeSession(FakeResponse(b"x"))
+    download(MONTHLY, dt.date(2026, 10, 1), con=con, bronze_root=tmp_path, session=session, now=T0)
+    assert session.calls[0][0] == "GET"
+    assert session.calls[0][2] is None
+
+
+def test_empty_body_is_an_error_not_a_new_file(con, tmp_path: Path):
+    session = FakeSession(FakeResponse(b""))
+    with pytest.raises(RuntimeError, match="empty response"):
+        download(
+            POST_YEARLY, dt.date(2026, 4, 1), con=con, bronze_root=tmp_path, session=session,
+            now=T0,
+        )  # fmt: skip
+    assert manifest(con) == [("error", 200, None)]
+    assert not list(tmp_path.rglob("*.csv"))
+
+
+def test_fiscal_yearly_periods_between():
+    days = periods_between(POST_YEARLY, dt.date(2025, 3, 31), dt.date(2026, 4, 1))
+    assert days == [dt.date(2025, 3, 31), dt.date(2025, 4, 1), dt.date(2026, 4, 1)]

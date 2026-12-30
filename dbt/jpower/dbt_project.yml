@@ -24,6 +24,9 @@ models:
     gold:
       +materialized: table
       +schema: gold
+    semantic: # MetricFlow time spine; metrics themselves are YAML (models/semantic)
+      +materialized: table
+      +schema: semantic
 
 seeds:
   jpower:

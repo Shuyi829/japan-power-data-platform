@@ -30,3 +30,36 @@ models:
                 values: [ok, missing, invalid]
       - name: downloaded_at_utc
         description: When the file version this value came from was downloaded (as-of time).
+
+  - name: spot_market
+    description: >
+      JEPX day-ahead (spot) market per half hour, latest revision only. area_price has one
+      row per area (JPY/kWh); system_price and the bid/contract volumes (kWh per half hour)
+      are market-wide with area_code NULL. 0.01 JPY/kWh is the price floor.
+    columns:
+      - name: source
+        tests: [not_null]
+      - name: area_code
+        description: NULL for market-wide metrics.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('areas')
+                field: area_code
+      - name: period_start_jst
+        tests: [not_null]
+      - name: period_start_utc
+        tests: [not_null]
+      - name: metric
+        description: area_price, system_price, sell_bid_volume, buy_bid_volume, contract_volume, (sell|buy)_block_(bid|contract)_volume
+        tests: [not_null]
+      - name: unit
+        tests:
+          - accepted_values:
+              arguments:
+                values: [JPY/kWh, kWh]
+      - name: quality_flag
+        tests:
+          - accepted_values:
+              arguments:
+                values: [ok, missing, invalid]

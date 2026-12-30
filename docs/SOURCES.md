@@ -27,8 +27,41 @@ or documents — not even URLs or column mappings.
 
 - Site: https://www.jepx.jp/en/electricpower/market-data/spot/
 - System price + 9 area prices, 48 half-hour periods per day, period labels are period-beginning.
-- The page renders prices in an HTML table after picking a date. **First check whether a direct
-  30-minute CSV download exists** (much more robust than scraping).
+
+### JEPX spot (`jepx_spot`) — verified from a downloaded file, 2026-12-30
+
+- **Direct CSV exists**, one file per **fiscal year** (April–March), rewritten after each daily
+  auction: `spot_summary_<FY>.csv`. Fiscal years offered: 2005–2026
+  (`https://www.jepx.jp/js/get_graph_year.php?dir=spot_summary` returns `2026,2005`).
+- Download is a **form POST**, not a GET: `POST https://www.jepx.jp/_download.php` with
+  urlencoded `dir=spot_summary&file=spot_summary_<FY>.csv` and a `Referer` of the spot page.
+  A multipart POST, or a request without the Referer, gets **HTTP 200 with an empty body**,
+  so the downloader treats an empty body as an error. The response is
+  `application/octet-stream; name=spot_summary_<FY>.csv`.
+- No published rate limits or API terms; robots.txt is 404. One request per fiscal-year file,
+  1 s apart during backfills.
+- cp932, CRLF, one header row, no unit line, unquoted, no thousands separators.
+- Columns (19): 受渡日 (`YYYY/MM/DD`), 時刻コード (period code **1–48**: 1 = 00:00–00:30 JST,
+  so period-beginning), sell/buy bid and contracted volumes (kWh per half hour),
+  システムプライス, 9 × エリアプライス<area> (JPY/kWh), sell/buy block bid and contracted volumes.
+  No Okinawa column (not part of JEPX).
+- Stored as long rows in `raw.spot_market`: `area_price` with the area code, everything else
+  market-wide with `area_code` NULL.
+- FY2026 file on 2026-12-30: 1 April – 30 December, 274 × 48 rows, no blanks or duplicates;
+  prices 0.01–105.00 JPY/kWh (Hokkaido max). Half hours at the 0.01 floor: Shikoku 1,081,
+  Kyushu 959, Tohoku 642, Hokkaido 629, Chugoku 512, system price 291.
+- The file for delivery day D appears after the auction on D−1 (gate closes 10:00 JST): on
+  30 December it ran to 30 December at 09:15 JST and to 31 December at 12:03 JST. The
+  daily job runs at 11:00 JST; narrow the update time down before relying on it.
+- FY2023–FY2025 (downloaded 2026-12-30) use the same 19-column header as FY2026. Full
+  years, no blanks: FY2023 has 17,568 half hours (leap year), FY2024 and FY2025 17,520.
+  Half hours with Kyushu at the 0.01 floor: FY2023 2,178, FY2024 1,167, FY2025 983.
+  Highest area prices: Hokkaido 105.00 (2026-10-20 05:30), Chubu 100.00 (2024-09-23 17:00–18:00).
+- FY2005–FY2022 are not yet checked: their headers may differ, and the header check will
+  fail the load if they do.
+
+Fixture: `tests/fixtures/jepx/spot_summary_2026_head.csv` (header + 1–7 April 2026, bytes
+unchanged from the FY2026 file).
 
 ## 2. Area supply–demand / generation mix (9 TSOs)
 
@@ -139,3 +172,8 @@ Fixture: `tests/fixtures/kyushu/eria_jukyu_202610_09.csv` (October 2026, downloa
 - 2026-10-27 — Kyushu — `24:00:00` in final files — time parser accepts H:MM and H:MM:00
 - 2026-10-27 — Kyushu — `2025/12/1` dates in 2025-12 — `date_formats` list in config, each matched exactly
 - 2026-10-27 — Kyushu — wind −2 MW — plausibility test allows −50 MW for solar and wind
+- 2026-12-23 — Kyushu — preliminary 20-col monthly files are later replaced by 22-col final files (Sep and Oct 2026 were final by Dec 23); keeping an old preliminary month leaves gaps in `thermal_curtailment` / `biomass_curtailment` — re-pulled; the scheduler should re-pull the last ~3 months, not only the current one
+- 2026-12-30 — JEPX — download needs a urlencoded POST plus Referer; otherwise HTTP 200 with an empty body — config `http_method`/`form`/`headers`; empty body is a download error
+- 2026-12-30 — JEPX — time is a period code 1–48, not a clock label — `time_format: period_code`
+- 2026-12-30 — JEPX — one row holds market-wide values and 9 area prices in different units — `column_map` entries take `{metric, area, unit}`
+- 2026-12-30 — Kyushu — revisions compared across every stored file version (Sep, Oct, Dec 2026): **demand is never revised**, not within the day, not after a week, not from preliminary to final file. Preliminary files are also stable over a week (Dec: 12-23 vs 12-30, 0 changes). The preliminary → final switch revises supply only: solar and wind in ~55–60% of half hours (avg ~3–9 MW, max 76 MW), total_supply in ~85% (max 32 MW), thermal_lng in 60–80% (avg ~470–490 MW; split of thermal between fuels changes) — silver already picks the latest version; still re-pull ~3 months so finals land

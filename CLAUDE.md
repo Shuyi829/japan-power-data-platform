@@ -64,6 +64,6 @@ Read `docs/PLAN.md` for the roadmap, `docs/SOURCES.md` for source details and kn
 
 ## Related project
 
-`../05 weather-api-data-engineering` is the author's earlier weather pipeline. Review it before
+`C:\Users\schen\repos\weather-api-data-engineering` is the author's earlier weather pipeline. Review it before
 scaffolding and reuse its patterns (tooling, layout, ingestion code) where sensible; weather per
 area becomes one source in this platform.

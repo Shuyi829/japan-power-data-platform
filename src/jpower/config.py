@@ -19,14 +19,35 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "sources.yaml"
 
 TimeConvention = Literal["period_start", "period_end"]
+TimeFormat = Literal["hh:mm", "period_code"]
+Frequency = Literal["daily", "monthly", "yearly", "fiscal_yearly"]
+
+
+@dataclass(frozen=True)
+class ColumnSpec:
+    """Where one source column goes: metric code, plus area and unit if they differ by column."""
+
+    metric: str
+    area: str | None = None
+    unit: str | None = None
 
 
 @dataclass(frozen=True)
 class SourceConfig:
     name: str
     url_template: str
-    frequency: Literal["daily", "monthly", "yearly"]
+    frequency: Frequency
     domain: str = "area_supply"
+    http_method: Literal["GET", "POST"] = "GET"
+    form: dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
+    filename: str | None = None
+    # Daily orchestration: cron in JST, and which files each run re-pulls, as days
+    # back/ahead of today (JST). Re-pulling a window, not just today, picks up revisions
+    # and anything a missed run left behind.
+    schedule_cron: str | None = None
+    repull_days_back: int = 0
+    repull_days_ahead: int = 0
     encoding: str = "utf-8"
     skip_rows: int = 0
     header_layouts: list[list[str]] = field(default_factory=list)
@@ -36,8 +57,15 @@ class SourceConfig:
     date_column: str = "DATE"
     date_formats: list[str] = field(default_factory=lambda: ["%Y%m%d"])
     time_column: str = "TIME"
+    time_format: TimeFormat = "hh:mm"
     unit: str = "MW"
-    column_map: dict[str, str] = field(default_factory=dict)
+    column_map: dict[str, str | dict[str, str]] = field(default_factory=dict)
+
+    def column_spec(self, column: str) -> ColumnSpec:
+        """Resolve a column_map entry: a bare metric code, or {metric, area, unit}."""
+        entry = self.column_map[column]
+        spec = ColumnSpec(entry) if isinstance(entry, str) else ColumnSpec(**entry)
+        return ColumnSpec(spec.metric, spec.area or self.area_code, spec.unit or self.unit)
 
 
 def _check(source: SourceConfig) -> SourceConfig:
@@ -46,6 +74,11 @@ def _check(source: SourceConfig) -> SourceConfig:
     unmapped = [c for c in source.column_map if normalize(c) not in known]
     if unmapped:
         raise ValueError(f"{source.name}: column_map keys not in any header layout: {unmapped}")
+    for column in source.column_map:
+        try:
+            source.column_spec(column)
+        except TypeError as exc:  # unknown or missing key inside a {metric, area, unit} entry
+            raise ValueError(f"{source.name}: bad column_map entry for {column!r}: {exc}") from exc
     return source
 
 

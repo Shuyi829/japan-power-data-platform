@@ -17,6 +17,11 @@
 #                     (date_formats: tried in order, each must match exactly)
 #   unit              unit of every value column (MW = average MW over the half hour)
 #   column_map        normalized header -> metric code; only mapped columns are kept
+#                     or {metric, area, unit} when area/unit differ per column
+#   http_method / form / headers / filename   POST form downloads (JEPX)
+#   schedule_cron     daily Dagster schedule, cron in JST (Asia/Tokyo)
+#   repull_days_back / repull_days_ahead      files each scheduled run re-downloads:
+#                     every file period from today-back to today+ahead (JST)
 
 sources:
   kyushu_area_supply:
@@ -24,6 +29,10 @@ sources:
     url_template: https://www.kyuden.co.jp/td_area_jukyu/csv/eria_jukyu_{yyyymm}_09.csv
     frequency: monthly
     domain: area_supply
+    # Final files replace preliminary ones weeks later (see SOURCES.md), so each run
+    # re-pulls the current month and the three before it (4 requests).
+    schedule_cron: "30 1 * * *" # 01:30 JST: yesterday's last half hour is posted by then (verify)
+    repull_days_back: 92
     encoding: cp932
     skip_rows: 1 # row 0 is a unit/group line: 単位[MW平均], 供給力
     time_convention: period_end # 0:30 ... 24:00 (final files: 24:00:00)
@@ -60,3 +69,57 @@ sources:
       連系線: interconnector_net_export # positive = export out of the area
       その他: other
       合計: total_supply
+
+  jepx_spot:
+    # JEPX day-ahead (spot) results: one file per fiscal year (April-March), rewritten
+    # after each daily auction. Downloaded through the site's form, which needs a POST
+    # and a Referer from the spot page (without them JEPX answers 200 with an empty body).
+    url_template: https://www.jepx.jp/_download.php
+    http_method: POST
+    form:
+      dir: spot_summary
+      file: spot_summary_{fy}.csv
+    headers:
+      Referer: https://www.jepx.jp/electricpower/market-data/spot/
+    filename: spot_summary_{fy}.csv
+    frequency: fiscal_yearly
+    domain: spot_market
+    # The auction for day D closes 10:00 JST on D-1; at 09:15 JST the file had no D yet.
+    # Yesterday..tomorrow covers the fiscal-year switch on 31 March / 1 April (1-2 requests).
+    schedule_cron: "0 11 * * *" # 11:00 JST (verify when the file updates)
+    repull_days_back: 1
+    repull_days_ahead: 1
+    encoding: cp932
+    date_column: 受渡日
+    date_formats: ["%Y/%m/%d"]
+    time_column: 時刻コード
+    time_format: period_code # 1 = 00:00-00:30 JST ... 48 = 23:30-24:00
+    time_convention: period_start
+    header_layouts:
+      # FY2026 file (checked 2026-12-30); older fiscal years not yet verified
+      - [受渡日, 時刻コード, 売り入札量(kWh), 買い入札量(kWh), 約定総量(kWh),
+         システムプライス(円/kWh), エリアプライス北海道(円/kWh), エリアプライス東北(円/kWh),
+         エリアプライス東京(円/kWh), エリアプライス中部(円/kWh), エリアプライス北陸(円/kWh),
+         エリアプライス関西(円/kWh), エリアプライス中国(円/kWh), エリアプライス四国(円/kWh),
+         エリアプライス九州(円/kWh), 売りブロック入札総量(kWh), 売りブロック約定総量(kWh),
+         買いブロック入札総量(kWh), 買いブロック約定総量(kWh)]
+    # Market-wide columns have no area (area_code NULL); area prices carry their area.
+    # Volumes are kWh per half hour, prices JPY/kWh.
+    column_map:
+      売り入札量(kWh): { metric: sell_bid_volume, unit: kWh }
+      買い入札量(kWh): { metric: buy_bid_volume, unit: kWh }
+      約定総量(kWh): { metric: contract_volume, unit: kWh }
+      システムプライス(円/kWh): { metric: system_price, unit: JPY/kWh }
+      エリアプライス北海道(円/kWh): { metric: area_price, area: HKD, unit: JPY/kWh }
+      エリアプライス東北(円/kWh): { metric: area_price, area: THK, unit: JPY/kWh }
+      エリアプライス東京(円/kWh): { metric: area_price, area: TKY, unit: JPY/kWh }
+      エリアプライス中部(円/kWh): { metric: area_price, area: CHB, unit: JPY/kWh }
+      エリアプライス北陸(円/kWh): { metric: area_price, area: HKR, unit: JPY/kWh }
+      エリアプライス関西(円/kWh): { metric: area_price, area: KNS, unit: JPY/kWh }
+      エリアプライス中国(円/kWh): { metric: area_price, area: CGK, unit: JPY/kWh }
+      エリアプライス四国(円/kWh): { metric: area_price, area: SKK, unit: JPY/kWh }
+      エリアプライス九州(円/kWh): { metric: area_price, area: KYS, unit: JPY/kWh }
+      売りブロック入札総量(kWh): { metric: sell_block_bid_volume, unit: kWh }
+      売りブロック約定総量(kWh): { metric: sell_block_contract_volume, unit: kWh }
+      買いブロック入札総量(kWh): { metric: buy_block_bid_volume, unit: kWh }
+      買いブロック約定総量(kWh): { metric: buy_block_contract_volume, unit: kWh }
