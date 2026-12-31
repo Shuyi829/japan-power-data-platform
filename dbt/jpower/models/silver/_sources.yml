@@ -8,9 +8,9 @@ sources:
       - name: area_supply
         description: Area demand and generation mix, all file versions, long format.
         loaded_at_field: downloaded_at_utc
-        freshness: # pulled once a day (01:30 JST); Kyushu updates its current-month file through the day
-          warn_after: { count: 26, period: hour }
-          error_after: { count: 50, period: hour }
+        freshness: # pulled every 30 min; the current-month file gains a half hour about every 30 min
+          warn_after: { count: 2, period: hour }
+          error_after: { count: 6, period: hour }
       - name: spot_market
         description: JEPX day-ahead results (system/area prices, bid and contract volumes), all file versions, long format.
         loaded_at_field: downloaded_at_utc

@@ -5,17 +5,17 @@ Every number comes from the semantic layer: the metrics.* tables that
 The only exception is the half-hourly scatter, which plots gold.mart_net_demand_floor
 rows directly (individual points, not a metric).
 
+Reads the Parquet snapshots in data/snapshots/ (refreshed at the end of every pipeline
+run), never the pipeline's DuckDB file, so the dashboard can stay open while jobs run.
+
 Run:  uv run streamlit run dashboard/app.py
 """
 
-from pathlib import Path
-
 import altair as alt
-import duckdb
 import pandas as pd
 import streamlit as st
 
-DB = Path(__file__).resolve().parents[1] / "data" / "japan_power.duckdb"
+from jpower.snapshots import DEFAULT_SNAPSHOT_DIR, open_snapshots
 
 # Reference palette (validated): categorical slots 1-2, one-hue sequential blue ramp.
 BLUE, ORANGE = "#257de0", "#f47230"
@@ -26,10 +26,10 @@ AREA_NAMES = {"KYS": "Kyushu"}
 st.set_page_config(page_title="Japan power: floor prices", layout="wide")
 
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=300)
 def query(sql: str) -> pd.DataFrame:
-    """Read-only, short-lived connection so the daily pipeline can still write."""
-    with duckdb.connect(str(DB), read_only=True) as con:
+    """Query the Parquet snapshots (in-memory DuckDB): never locks the pipeline's database."""
+    with open_snapshots(DEFAULT_SNAPSHOT_DIR) as con:
         return con.execute(sql).df()
 
 

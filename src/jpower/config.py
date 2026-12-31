@@ -24,6 +24,21 @@ Frequency = Literal["daily", "monthly", "yearly", "fiscal_yearly"]
 
 
 @dataclass(frozen=True)
+class ScheduleSpec:
+    """One Dagster schedule for a source: when to run (cron, JST) and which files to re-pull.
+
+    Each run re-downloads every file period from today-``repull_days_back`` to
+    today+``repull_days_ahead`` (JST). A frequent schedule can re-pull just the current
+    file; a nightly one can re-pull months back to pick up final (revised) files.
+    """
+
+    name: str
+    cron: str
+    repull_days_back: int = 0
+    repull_days_ahead: int = 0
+
+
+@dataclass(frozen=True)
 class ColumnSpec:
     """Where one source column goes: metric code, plus area and unit if they differ by column."""
 
@@ -42,12 +57,7 @@ class SourceConfig:
     form: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     filename: str | None = None
-    # Daily orchestration: cron in JST, and which files each run re-pulls, as days
-    # back/ahead of today (JST). Re-pulling a window, not just today, picks up revisions
-    # and anything a missed run left behind.
-    schedule_cron: str | None = None
-    repull_days_back: int = 0
-    repull_days_ahead: int = 0
+    schedules: list[ScheduleSpec] = field(default_factory=list)
     encoding: str = "utf-8"
     skip_rows: int = 0
     header_layouts: list[list[str]] = field(default_factory=list)
@@ -86,4 +96,8 @@ def load_sources(path: Path = DEFAULT_CONFIG) -> dict[str, SourceConfig]:
     """Return source configs keyed by name. Fails loudly on unknown or missing keys."""
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     sources = raw.get("sources") or {}
-    return {name: _check(SourceConfig(name=name, **cfg)) for name, cfg in sources.items()}
+    out = {}
+    for name, cfg in sources.items():
+        schedules = [ScheduleSpec(**s) for s in cfg.pop("schedules", None) or []]
+        out[name] = _check(SourceConfig(name=name, schedules=schedules, **cfg))
+    return out

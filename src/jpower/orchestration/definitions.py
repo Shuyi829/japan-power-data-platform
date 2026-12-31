@@ -6,9 +6,10 @@ Asset graph (keys in brackets):
     (download)           (load.py)         (dbt models, as dagster-dbt assets)   (export.py)
 
 - One bronze asset per source, so one publisher's outage fails only its own asset, with
-  its own retry policy (exponential backoff, capped). Each run re-pulls the source's
-  configured window of files (``repull_days_back`` / ``repull_days_ahead``), so revisions
-  and anything a missed run left behind are picked up; unchanged files are not stored twice.
+  its own retry policy (exponential backoff, capped). Each source can have several
+  schedules (config ``schedules``); each passes its own re-pull window as run config,
+  e.g. Kyushu: current month every 30 min, last 3 months nightly. Revisions and anything
+  a missed run left behind are picked up; unchanged files are not stored twice.
 - One raw asset per domain table; it loads every pending bronze file of that domain.
 - dbt models and tests run as assets and asset checks via dagster-dbt.
 - Each raw asset has a freshness check that runs ``dbt source freshness`` for its table
@@ -36,6 +37,7 @@ from jpower.export import DEFAULT_EXPORT_DIR, export_table
 from jpower.ingest.bronze import DEFAULT_DB, download, make_session, period_key, periods_between
 from jpower.load import load_source
 from jpower.metrics import compile_sql, materialize, saved_query_names
+from jpower.snapshots import DEFAULT_SNAPSHOT_DIR, export_snapshots
 
 JST = dt.timezone(dt.timedelta(hours=9), "JST")
 DBT_DIR = PROJECT_ROOT / "dbt" / "jpower"
@@ -57,10 +59,17 @@ if not dbt_project.manifest_path.exists():  # e.g. a fresh clone or CI before an
 # --- bronze: one asset per source ---------------------------------------------------------
 
 
-def repull_days(source: SourceConfig, today: dt.date) -> list[dt.date]:
-    """One date per file period in the source's re-pull window around ``today`` (JST)."""
-    start = today - dt.timedelta(days=source.repull_days_back)
-    end = today + dt.timedelta(days=source.repull_days_ahead)
+class RepullConfig(dg.Config):
+    """Which files a run re-downloads: periods from today-days_back to today+days_ahead."""
+
+    days_back: int = 0
+    days_ahead: int = 0
+
+
+def repull_days(source: SourceConfig, today: dt.date, back: int, ahead: int) -> list[dt.date]:
+    """One date per file period in the re-pull window around ``today`` (JST)."""
+    start = today - dt.timedelta(days=back)
+    end = today + dt.timedelta(days=ahead)
     return periods_between(source, start, end)
 
 
@@ -75,13 +84,14 @@ def _bronze_asset(source: SourceConfig) -> dg.AssetsDefinition:
         ),  # 5, 10, 20 min: rides out short outages without hammering the site
         kinds={"python", "duckdb"},
     )
-    def _asset(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    def _asset(context: dg.AssetExecutionContext, config: RepullConfig) -> dg.MaterializeResult:
         today = dt.datetime.now(JST).date()
+        window = repull_days(source, today, config.days_back, config.days_ahead)
         statuses: dict[str, str] = {}
         failures: list[str] = []
         session = make_session()
         with duckdb.connect(str(DEFAULT_DB)) as con:
-            for i, day in enumerate(repull_days(source, today)):
+            for i, day in enumerate(window):
                 if i:
                     time.sleep(1.0)  # one request per second, as in the CLI backfill
                 key = period_key(source, day)
@@ -235,29 +245,61 @@ def metric_tables(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
     return dg.MaterializeResult(metadata={f"rows_{k}": v for k, v in rows.items()})
 
 
-# --- jobs and schedules: one per source -----------------------------------------------------
+# --- snapshots: Parquet read copies, the last step of every run ---------------------------
+
+
+@dg.asset(
+    key=["snapshots", "parquet"],
+    group_name="snapshots",
+    deps=[
+        dg.AssetKey(["metrics", "saved_queries"]),
+        dg.AssetKey(["silver", "area_supply"]),
+        dg.AssetKey(["silver", "spot_market"]),
+        *(dg.AssetKey(t.split(".")) for t in EXPORTS),
+    ],
+    description="ref/silver/gold/metrics as Parquet in data/snapshots/ for readers "
+    "(DuckDB UI, dashboard), so they never lock the pipeline's database.",
+    kinds={"parquet", "duckdb"},
+)
+def parquet_snapshots(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    with duckdb.connect(str(DEFAULT_DB), read_only=True) as con:
+        rows = export_snapshots(con, DEFAULT_SNAPSHOT_DIR)
+    context.log.info(f"{len(rows)} snapshot(s) written to {DEFAULT_SNAPSHOT_DIR}")
+    return dg.MaterializeResult(metadata={"tables": len(rows), **rows})
+
+
+# --- jobs and schedules: one job per source, one schedule per config entry -----------------
 
 
 def source_job(source: SourceConfig):
     """Everything downstream of the source's bronze asset, incl. dbt tests and checks."""
     return dg.define_asset_job(
-        name=f"{source.name}_daily",
+        name=f"{source.name}_refresh",
         selection=dg.AssetSelection.assets(dg.AssetKey(["bronze", source.name])).downstream(),
         description=f"Download {source.name}, load raw.{source.domain}, dbt build, export.",
     )
 
 
 JOBS = {name: source_job(s) for name, s in SOURCES.items()}
-SCHEDULES = [
-    dg.ScheduleDefinition(
-        job=JOBS[name],
-        cron_schedule=s.schedule_cron,
+
+
+def _schedule(source: SourceConfig, spec) -> dg.ScheduleDefinition:
+    op = f"bronze__{source.name}"  # op name of the asset key bronze/<source>
+    window = {"days_back": spec.repull_days_back, "days_ahead": spec.repull_days_ahead}
+    return dg.ScheduleDefinition(
+        name=f"{source.name}_{spec.name}",
+        job=JOBS[source.name],
+        cron_schedule=spec.cron,
         execution_timezone="Asia/Tokyo",
-        default_status=dg.DefaultScheduleStatus.STOPPED,  # switch on in the UI when ready
+        run_config={"ops": {op: {"config": window}}},
+        tags={"schedule_window": f"-{spec.repull_days_back}d/+{spec.repull_days_ahead}d"},
+        # Running as soon as a Dagster daemon is up (scripts/run_dagster.ps1); stop one in
+        # the UI under Automation if needed.
+        default_status=dg.DefaultScheduleStatus.RUNNING,
     )
-    for name, s in SOURCES.items()
-    if s.schedule_cron
-]
+
+
+SCHEDULES = [_schedule(s, spec) for s in SOURCES.values() for spec in s.schedules]
 
 defs = dg.Definitions(
     assets=[
@@ -266,6 +308,7 @@ defs = dg.Definitions(
         dbt_models,
         *(_export_asset(t) for t in EXPORTS),
         metric_tables,
+        parquet_snapshots,
     ],
     asset_checks=[_freshness_check(d) for d in DOMAINS],
     jobs=list(JOBS.values()),

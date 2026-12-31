@@ -1,6 +1,5 @@
 """Dagster definitions: graph shape, per-source jobs and schedules, re-pull windows."""
 
-import dataclasses
 import datetime as dt
 
 import dagster as dg
@@ -19,17 +18,49 @@ def test_definitions_load():
     dg.Definitions.validate_loadable(defs)
 
 
-def test_every_source_has_a_job_and_schedule():
-    schedules = {s.name: s for s in defs.get_repository_def().schedule_defs}
+SCHEDULES = {s.name: s for s in defs.get_repository_def().schedule_defs}
+
+
+def run_config(schedule_name: str) -> dict:
+    """The run config a tick of this schedule would launch with."""
+    data = SCHEDULES[schedule_name].evaluate_tick(dg.build_schedule_context())
+    return data.run_requests[0].run_config
+
+
+def window(schedule_name: str) -> dict:
+    return next(iter(run_config(schedule_name)["ops"].values()))["config"]
+
+
+def test_every_configured_schedule_exists_and_runs():
     for name, source in SOURCES.items():
-        assert defs.resolve_job_def(f"{name}_daily")
-        schedule = schedules[f"{name}_daily_schedule"]
-        assert schedule.cron_schedule == source.schedule_cron
-        assert schedule.execution_timezone == "Asia/Tokyo"
+        assert defs.resolve_job_def(f"{name}_refresh")
+        assert source.schedules
+        for spec in source.schedules:
+            schedule = SCHEDULES[f"{name}_{spec.name}"]
+            assert schedule.job_name == f"{name}_refresh"
+            assert schedule.cron_schedule == spec.cron
+            assert schedule.execution_timezone == "Asia/Tokyo"
+            assert schedule.default_status == dg.DefaultScheduleStatus.RUNNING
+            assert window(schedule.name) == {
+                "days_back": spec.repull_days_back,
+                "days_ahead": spec.repull_days_ahead,
+            }
+
+
+def test_kyushu_runs_every_half_hour_and_repulls_months_nightly():
+    assert SCHEDULES["kyushu_area_supply_every_30min"].cron_schedule == "10,40 * * * *"
+    assert window("kyushu_area_supply_every_30min")["days_back"] == 1
+    assert window("kyushu_area_supply_nightly_3_months")["days_back"] == 92
+
+
+def test_schedule_run_config_is_valid_for_the_job():
+    job = defs.resolve_job_def("kyushu_area_supply_refresh")
+    for name in ("kyushu_area_supply_every_30min", "kyushu_area_supply_nightly_3_months"):
+        assert dg.validate_run_config(job, run_config(name))
 
 
 def test_kyushu_job_runs_bronze_to_export():
-    assert keys("kyushu_area_supply_daily") == {
+    assert keys("kyushu_area_supply_refresh") == {
         "bronze/kyushu_area_supply",
         "raw/area_supply",
         "silver/area_supply",
@@ -40,18 +71,20 @@ def test_kyushu_job_runs_bronze_to_export():
         "exports/kyushu_supply_30min",
         "exports/mart_net_demand_floor",
         "metrics/saved_queries",
+        "snapshots/parquet",
     }
 
 
 def test_jepx_job_never_downloads_kyushu():
     """One source's job never re-downloads another source; shared marts are rebuilt."""
-    assert keys("jepx_spot_daily") == {
+    assert keys("jepx_spot_refresh") == {
         "bronze/jepx_spot",
         "raw/spot_market",
         "silver/spot_market",
         "gold/mart_net_demand_floor",
         "exports/mart_net_demand_floor",
         "metrics/saved_queries",
+        "snapshots/parquet",
     }
 
 
@@ -61,11 +94,23 @@ def test_raw_tables_have_freshness_checks():
     assert freshness == {"raw/area_supply", "raw/spot_market"}
 
 
-def test_kyushu_repulls_current_month_and_three_before():
-    days = repull_days(SOURCES["kyushu_area_supply"], dt.date(2026, 12, 30))
-    assert [period_key(SOURCES["kyushu_area_supply"], d) for d in days] == [
-        "202609", "202610", "202611", "202612",
-    ]  # fmt: skip
+KYS = SOURCES["kyushu_area_supply"]
+
+
+def test_kyushu_nightly_repulls_current_month_and_three_before():
+    days = repull_days(KYS, dt.date(2026, 12, 30), back=92, ahead=0)
+    assert [period_key(KYS, d) for d in days] == ["202609", "202610", "202611", "202612"]
+
+
+@pytest.mark.parametrize(
+    ("today", "expected"),
+    [
+        (dt.date(2026, 12, 30), ["202612"]),  # one request most of the month
+        (dt.date(2027, 1, 1), ["202612", "202701"]),  # 1st: finish the previous month too
+    ],
+)
+def test_kyushu_half_hourly_pulls_current_month(today, expected):
+    assert [period_key(KYS, d) for d in repull_days(KYS, today, back=1, ahead=0)] == expected
 
 
 @pytest.mark.parametrize(
@@ -78,12 +123,11 @@ def test_kyushu_repulls_current_month_and_three_before():
 )
 def test_jepx_repull_crosses_fiscal_year(today, expected):
     source = SOURCES["jepx_spot"]
-    assert [period_key(source, d) for d in repull_days(source, today)] == expected
+    assert [period_key(source, d) for d in repull_days(source, today, 1, 1)] == expected
 
 
-def test_repull_window_defaults_to_today_only():
-    source = dataclasses.replace(SOURCES["kyushu_area_supply"], repull_days_back=0)
-    assert repull_days(source, dt.date(2026, 12, 30)) == [dt.date(2026, 12, 30)]
+def test_repull_window_of_zero_is_today_only():
+    assert repull_days(KYS, dt.date(2026, 12, 30), 0, 0) == [dt.date(2026, 12, 30)]
 
 
 def test_freshness_status_from_dbt_results():

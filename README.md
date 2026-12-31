@@ -29,27 +29,66 @@ uv run streamlit run dashboard/app.py          # http://localhost:8501
 cd dbt/jpower; uv run mf query --saved-query floor_by_fiscal_year   # ad hoc, via MetricFlow
 ```
 
-The dashboard opens the database read-only; stop it before a manual `dbt build` if
-DuckDB reports the file as locked.
+## Reading the data without blocking the pipeline
 
-## Daily runs (Dagster)
-
-One job per source, each on its own schedule (cron in JST, from `config/sources.yaml`):
-download the source's re-pull window → load raw → `dbt build` (models + tests) → export,
-plus a `dbt source freshness` check per raw table.
-
-| Job | Schedule (JST) | Re-pulls each run |
-|---|---|---|
-| `kyushu_area_supply_daily` | 01:30 | current month + 3 before (final files replace preliminary ones) |
-| `jepx_spot_daily` | 11:00 | fiscal-year file(s) covering yesterday … tomorrow |
+DuckDB lets one process write a database file only while no other process has it open,
+so readers never open `data/japan_power.duckdb`. Every pipeline run ends by exporting
+`ref`, `silver`, `gold` and `metrics` as Parquet snapshots in `data/snapshots/`
+(`<schema>/<table>.parquet`, swapped in whole). The dashboard and the DuckDB UI read
+those, under the same table names (`gold.mart_net_demand_floor`, ...):
 
 ```powershell
-$env:DAGSTER_HOME = "$PWD\.dagster_home"   # queue allows one run at a time (DuckDB)
-uv run dagster dev                         # UI at http://localhost:3000; switch schedules on there
-uv run dagster job execute -m jpower.orchestration.definitions -j jepx_spot_daily  # one run, no UI
+uv run python -m jpower.snapshots --ui     # DuckDB UI on the snapshots; Ctrl+C to stop
+uv run python -m jpower.snapshots          # refresh the snapshots by hand
 ```
 
-Schedules start switched off. They only fire while `dagster dev` (or a daemon) is running.
+Snapshots are at most one run old (about 30 minutes). Opening the warehouse file itself
+(e.g. `duckdb.connect('data/japan_power.duckdb')`) still blocks the scheduled runs.
+
+## Scheduled runs (Dagster)
+
+One job per source (`<source>_refresh`): download the files in the run's re-pull window →
+load raw → `dbt build` (models + tests) → CSV exports → MetricFlow `metrics.*` tables,
+plus a `dbt source freshness` check per raw table. Schedules live in `config/sources.yaml`
+(cron in JST); each passes its own re-pull window.
+
+| Schedule | When (JST) | Re-pulls |
+|---|---|---|
+| `kyushu_area_supply_every_30min` | :10 and :40 every hour | current month (and the previous one on the 1st) — 1 request |
+| `kyushu_area_supply_nightly_3_months` | 01:25 | current month + 3 before, so final files replace preliminary ones — 4 requests |
+| `jepx_spot_daily` | 11:00 | fiscal-year file(s) covering yesterday … tomorrow |
+| `jepx_spot_daily_retry` | 13:00 | same, in case 11:00 was before the file updated |
+
+**Run it automatically (Windows):** register a scheduled task once; it starts Dagster
+(UI + scheduler) hidden at every logon and restarts it if it crashes:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\register_dagster_task.ps1
+```
+
+Remove it with `Unregister-ScheduledTask -TaskName "jpower-dagster" -Confirm:$false`.
+To load new code, restart it. `Stop-ScheduledTask` only ends the wrapper script, so also
+end the old `dagster.exe` tree before starting it again:
+
+```powershell
+Stop-ScheduledTask -TaskName "jpower-dagster"
+Get-Process dagster -ErrorAction SilentlyContinue | ForEach-Object { taskkill /PID $_.Id /T /F }
+Start-ScheduledTask -TaskName "jpower-dagster"
+```
+
+Without the task, start it by hand with `powershell -ExecutionPolicy Bypass -File scripts\run_dagster.ps1`.
+UI: http://127.0.0.1:3000; logs: `.dagster_home/logs/`. Schedules start as RUNNING;
+pause one in the UI under Automation.
+
+Runs only happen while the computer is on and awake; after a gap, the next run's
+re-pull window catches up. Runs are queued one at a time. **Any other process that has
+`data/japan_power.duckdb` open makes them fail**: browse the Parquet snapshots instead
+(below). One run without the scheduler:
+
+```powershell
+$env:DAGSTER_HOME = "$PWD\.dagster_home"
+uv run dagster job execute -m jpower.orchestration.definitions -j jepx_spot_refresh
+```
 
 ## Pipeline by hand (Kyushu area supply)
 
@@ -90,7 +129,8 @@ silver picks the most recent download, so earlier views can always be rebuilt fr
 config/sources.yaml   per-source reader config (URL template, encoding, headers, time convention)
 src/jpower/           Python package: config, bronze ingestion, readers, loader, export,
                       orchestration/ (Dagster jobs, schedules, freshness checks),
-                      metrics.py (MetricFlow saved queries -> metrics.* tables)
+                      metrics.py (MetricFlow saved queries -> metrics.* tables),
+                      snapshots.py (Parquet read copies in data/snapshots/)
 dashboard/            Streamlit app (Kyushu floor-price page)
 dbt/jpower/           dbt project: seeds (area codes), silver and gold models
 tests/                pytest tests; tests/fixtures/ holds one raw sample file per source

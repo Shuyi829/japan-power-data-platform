@@ -120,10 +120,13 @@ re-pulled (see the SOURCES.md quirks log). The scheduler should re-pull the last
 the Kyushu history) downloaded through the JEPX form POST → `raw.spot_market` → `silver.spot_market` (area and system prices, volumes;
 latest revision, tested).
 
-**Dagster added 2026-12-30:** one daily job per source (`kyushu_area_supply_daily` 01:30 JST,
-`jepx_spot_daily` 11:00 JST): download the re-pull window → load raw → `dbt build` → export,
-plus a `dbt source freshness` check per raw table. Both jobs ran end to end on 2026-12-30.
-Schedules are defined but switched off until a Dagster process runs continuously.
+**Dagster added 2026-12-30:** one job per source (`<source>_refresh`): download the re-pull
+window → load raw → `dbt build` → export → metrics, plus a `dbt source freshness` check per
+raw table. Schedules per source from config: Kyushu every 30 min (current month) plus a
+nightly 3-month re-pull; JEPX 11:00 and 13:00 JST. They run whenever Dagster is up:
+`scripts/register_dagster_task.ps1` registers a Windows logon task that starts it hidden.
+Every run ends with Parquet snapshots (`data/snapshots/`) that the dashboard and the DuckDB
+UI read, so readers never lock the pipeline's DuckDB file (added 2026-12-31).
 
 **Stage A milestone reached 2026-12-30:** `gold.mart_net_demand_floor` (Kyushu net demand
 vs JEPX area/system price, floor and market-split flags) and `gold.kyushu_supply_30min`
@@ -139,9 +142,13 @@ about 8,200–8,700 MW otherwise; since FY2024 about 30% of 12:00 half hours are
    covers three areas.
 3. Weather per area (step 5), reusing the weather pipeline.
 4. (Optional) JEPX backfill of FY2005–FY2022; check each year's header layout.
-5. Keep the schedules running: a Dagster daemon (Windows Task Scheduler or a small VM),
-   then alerting (alert once, escalate, recovery message; DESIGN_REQUIREMENTS #8).
-6. Verify the posting times behind the schedules (JEPX file update, Kyushu last half hour).
+5. Alerting (alert once, escalate, recovery message; DESIGN_REQUIREMENTS #8).
+   Stage C: move off the laptop so runs don't stop when it sleeps — Dagster on a small
+   EC2 instance in Tokyo (ap-northeast-1), bronze files and snapshots in S3, DuckLake or
+   the Snowflake port for concurrent readers. First check that Kyushu and JEPX accept
+   downloads from an AWS IP.
+6. Measure the posting delays behind the schedules (Kyushu: how long after each half hour
+   it appears; JEPX: when the file updates) and tune the cron minutes.
 
 Design requirements for steps 6, 7, 12 and 13 (per-source jobs, re-pulling the previous day,
 alert once then escalate, run history) are listed in `docs/DESIGN_REQUIREMENTS.md` (added 2026-12-23).
