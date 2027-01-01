@@ -6,6 +6,12 @@ Half-hourly data platform for the Japanese wholesale power market, built only fr
 - Roadmap: [docs/PLAN.md](docs/PLAN.md)
 - Sources and quirks: [docs/SOURCES.md](docs/SOURCES.md)
 
+## Workflow
+
+![Pipeline workflow: public sources through bronze, raw, silver, gold and metrics to the dashboard](docs/workflow.svg)
+
+Edit [docs/workflow.drawio](docs/workflow.drawio) in draw.io, then re-export it as `docs/workflow.svg`.
+
 ## Setup
 
 ```bash
